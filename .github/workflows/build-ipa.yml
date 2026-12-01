@@ -6,16 +6,6 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Decode MFi credentials
-        env:
-          MFI_CERT_B64: ${{ secrets.MFI_CERT_B64 }}
-          MFI_KEY_B64: ${{ secrets.MFI_KEY_B64 }}
-        run: |
-          set -e
-          mkdir -p Reloc/Resources/MFi
-          echo "$MFI_CERT_B64" | base64 --decode > Reloc/Resources/MFi/certificate.p7b
-          echo "$MFI_KEY_B64" | base64 --decode > Reloc/Resources/MFi/identity.pk8
-          ls -l Reloc/Resources/MFi
       - name: Build unsigned app
         run: |
           set -e
