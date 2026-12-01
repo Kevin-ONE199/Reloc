@@ -1,0 +1,40 @@
+name: build-ipa
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Decode MFi credentials
+        env:
+          MFI_CERT_B64: ${{ secrets.MFI_CERT_B64 }}
+          MFI_KEY_B64: ${{ secrets.MFI_KEY_B64 }}
+        run: |
+          set -e
+          mkdir -p Reloc/Resources/MFi
+          echo "$MFI_CERT_B64" | base64 --decode > Reloc/Resources/MFi/certificate.p7b
+          echo "$MFI_KEY_B64" | base64 --decode > Reloc/Resources/MFi/identity.pk8
+          ls -l Reloc/Resources/MFi
+      - name: Build unsigned app
+        run: |
+          set -e
+          xcodebuild build \
+            -project Reloc.xcodeproj \
+            -scheme Reloc \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO
+      - name: Package IPA
+        run: |
+          set -e
+          rm -rf build/Payload && mkdir -p build/Payload
+          cp -R build/DerivedData/Build/Products/Release-iphoneos/Reloc.app build/Payload/Reloc.app
+          (cd build && zip -qry Reloc.ipa Payload)
+          ls -l build/Reloc.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Reloc-ipa
+          path: build/Reloc.ipa
+          retention-days: 7
