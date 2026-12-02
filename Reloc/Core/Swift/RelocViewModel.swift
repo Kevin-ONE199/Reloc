@@ -305,6 +305,7 @@ public final class RelocViewModel: ObservableObject {
     private var warmupTimeoutTask: Task<Void, Never>?
     private var warmupStartedAt: TimeInterval = 0
     private var warmupConfirmedFixes = 0
+    private var lastWarmupTickAt: TimeInterval = 0
     private var restoreTask: Task<Void, Never>?
     private var restoreNoticeTask: Task<Void, Never>?
     private var isRestoreRefreshGuideActive = false
@@ -2083,7 +2084,13 @@ public final class RelocViewModel: ObservableObject {
             warmupConfirmedFixes = 0
             appendEvent(ProtocolEvent(
                 name: "warmup_started",
-                detail: "{\"event\":\"warmup_started\"}"
+                detail: String(format: "{\"event\":\"warmup_started\",\"lat\":%.5f,\"lon\":%.5f,\"target_lat\":%.5f,\"target_lon\":%.5f}", warmupPlan.point.latitude, warmupPlan.point.longitude, warmupPlan.target.latitude, warmupPlan.target.longitude)
+            ))
+        } else if trajectoryDriver == nil, joystickDriver == nil,
+                  lastKnownRealLocation == nil, coreLocation.latest == nil {
+            appendEvent(ProtocolEvent(
+                name: "warmup_skipped",
+                detail: "{\"event\":\"warmup_skipped\",\"reason\":\"no_real_location\"}"
             ))
         }
         let initialSessionLocation = warmupPlan?.point ?? targetLocation
@@ -2776,16 +2783,28 @@ public final class RelocViewModel: ObservableObject {
                     lat2: warmup.latitude,
                     lon2: warmup.longitude
                 ) < 150.0
+            let dwell = ProcessInfo.processInfo.systemUptime - warmupStartedAt
             if nearWarmup {
                 warmupConfirmedFixes += 1
                 isAccessoryLocationConfirmed = true
                 session?.markCoreLocationConfirmed(true)
                 consecutiveLockLossCount = 0
-                let dwell = ProcessInfo.processInfo.systemUptime - warmupStartedAt
-                if warmupConfirmedFixes >= 8 && dwell >= 8.0 {
-                    completeWarmup(timedOut: false)
-                }
                 updateInjectionPhase()
+            }
+            // Wall-clock fallback: telemetry callbacks can be sparse while stationary, so never
+            // hold the user at the nearby point longer than 20s even if fix counting stalls.
+            if (!nearWarmup && dwell >= 20.0) || (warmupConfirmedFixes >= 8 && dwell >= 8.0) {
+                appendEvent(ProtocolEvent(
+                    name: "warmup_tick",
+                    detail: String(format: "{\"event\":\"warmup_tick\",\"fixes\":%d,\"dwell\":%.1f,\"near\":%@}", warmupConfirmedFixes, dwell, nearWarmup ? "true" : "false")
+                ))
+                completeWarmup(timedOut: warmupConfirmedFixes < 8)
+            } else if ProcessInfo.processInfo.systemUptime - lastWarmupTickAt >= 2.0 {
+                lastWarmupTickAt = ProcessInfo.processInfo.systemUptime
+                appendEvent(ProtocolEvent(
+                    name: "warmup_tick",
+                    detail: String(format: "{\"event\":\"warmup_tick\",\"fixes\":%d,\"dwell\":%.1f,\"near\":%@}", warmupConfirmedFixes, dwell, nearWarmup ? "true" : "false")
+                ))
             }
             return
         }
