@@ -744,6 +744,9 @@ struct MapPickerView: View {
     private var statusPillTitle: String {
         switch viewModel.injectionPhase {
         case .activeConfirmed:
+            if let remaining = viewModel.adoptionWindowSecondsRemaining {
+                return L10n.format("map.status.confirmed_countdown", remaining / 60, remaining % 60)
+            }
             return L10n.tr("map.status.confirmed")
         case .injectingPendingLock:
             return viewModel.needsLocationServiceRefresh

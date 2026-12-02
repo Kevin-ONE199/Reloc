@@ -306,6 +306,12 @@ public final class RelocViewModel: ObservableObject {
     private var warmupStartedAt: TimeInterval = 0
     private var warmupConfirmedFixes = 0
     private var lastWarmupTickAt: TimeInterval = 0
+    // Proactive adoption-window reminder: locationd drops the accessory fix after ~13-18 min;
+    // prompt a Location Services refresh before that window closes.
+    @Published public var adoptionWindowSecondsRemaining: Int?
+    private var windowCountdownTask: Task<Void, Never>?
+    private var postJumpPromptTask: Task<Void, Never>?
+    private let adoptionWindowDuration: TimeInterval = 12 * 60
     private var restoreTask: Task<Void, Never>?
     private var restoreNoticeTask: Task<Void, Never>?
     private var isRestoreRefreshGuideActive = false
@@ -2071,6 +2077,9 @@ public final class RelocViewModel: ObservableObject {
         warmupPoint = nil
         isWarmupActive = false
         jumpGraceUntil = 0
+        stopAdoptionWindowCountdown()
+        postJumpPromptTask?.cancel()
+        postJumpPromptTask = nil
         let warmupPlan = makeWarmupPlan(
             for: targetLocation,
             trajectoryDriver: trajectoryDriver,
@@ -2178,6 +2187,9 @@ public final class RelocViewModel: ObservableObject {
                         self.jumpGraceUntil = 0
                         self.warmupTimeoutTask?.cancel()
                         self.warmupTimeoutTask = nil
+                        self.stopAdoptionWindowCountdown()
+                        self.postJumpPromptTask?.cancel()
+                        self.postJumpPromptTask = nil
                         self.needsLocationServiceRefresh = false
                         self.injectionPhase = .idle
                         if self.isLocationRefreshGuideActive {
@@ -2327,6 +2339,55 @@ public final class RelocViewModel: ObservableObject {
             name: "warmup_completed",
             detail: String(format: "{\"event\":\"warmup_completed\",\"timed_out\":%@,\"lat\":%.5f,\"lon\":%.5f}", timedOut ? "true" : "false", target.latitude, target.longitude)
         ))
+        // In practice a >15 km jump needs a Location Services flush; surface the guide quickly
+        // instead of waiting for the generic lock watchdog.
+        postJumpPromptTask?.cancel()
+        postJumpPromptTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled, let self, self.snapshot.isRunning, !self.isAccessoryLocationConfirmed else { return }
+            self.needsLocationServiceRefresh = true
+            self.appendEvent(ProtocolEvent(
+                name: "post_jump_refresh_prompt",
+                detail: "{\"event\":\"post_jump_refresh_prompt\"}"
+            ))
+            self.updateInjectionPhase()
+        }
+    }
+
+    // MARK: - Adoption Window Countdown
+
+    private func startAdoptionWindowCountdown() {
+        guard adoptionWindowSecondsRemaining == nil else { return }
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        adoptionWindowSecondsRemaining = Int(adoptionWindowDuration)
+        windowCountdownTask?.cancel()
+        windowCountdownTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
+                let remaining = max(0, Int(self.adoptionWindowDuration - elapsed))
+                if self.adoptionWindowSecondsRemaining != remaining {
+                    self.adoptionWindowSecondsRemaining = remaining
+                }
+                if remaining == 0 {
+                    // Never auto-open Settings mid-work; one tap on the banner is enough.
+                    self.needsLocationServiceRefresh = true
+                    self.appendEvent(ProtocolEvent(
+                        name: "adoption_window_reminder",
+                        detail: "{\"event\":\"adoption_window_reminder\"}"
+                    ))
+                    self.updateInjectionPhase()
+                    return
+                }
+            }
+        }
+    }
+
+    private func stopAdoptionWindowCountdown() {
+        windowCountdownTask?.cancel()
+        windowCountdownTask = nil
+        adoptionWindowSecondsRemaining = nil
     }
 
     public func stopAndRestore() {
@@ -2337,6 +2398,9 @@ public final class RelocViewModel: ObservableObject {
         jumpGraceUntil = 0
         warmupTimeoutTask?.cancel()
         warmupTimeoutTask = nil
+        stopAdoptionWindowCountdown()
+        postJumpPromptTask?.cancel()
+        postJumpPromptTask = nil
         let activeSession = session
         session = nil
         pendingBackgroundSnapshot = nil
@@ -2903,6 +2967,9 @@ public final class RelocViewModel: ObservableObject {
 
         if confirmed {
             consecutiveLockLossCount = 0
+            if !inJumpGrace && !isWarmupActive && adoptionWindowSecondsRemaining == nil {
+                startAdoptionWindowCountdown()
+            }
         } else if isAccessoryLocationConfirmed {
             consecutiveLockLossCount += 1
             // Tolerate brief transient lag on tight turns (3 misses while still accessory-sourced;
@@ -2919,6 +2986,9 @@ public final class RelocViewModel: ObservableObject {
             session?.markCoreLocationConfirmed(confirmed)
             if confirmed {
                 needsLocationServiceRefresh = false
+                postJumpPromptTask?.cancel()
+                postJumpPromptTask = nil
+                startAdoptionWindowCountdown()
                 lockWatchdogTask?.cancel()
                 lockWatchdogTask = nil
                 keepAlive.endTransientBackgroundBridge()
@@ -2942,6 +3012,7 @@ public final class RelocViewModel: ObservableObject {
             } else if wasConfirmed && !isLocationRefreshGuideActive && !snapshot.activeSentences.isEmpty {
                 // Mid-session lock drift or `CLNmeaScreener` dead-reckoning freeze: hold trajectory,
                 // burst valid NMEA, and surface refresh banner immediately if screening blocked updates.
+                stopAdoptionWindowCountdown()
                 let reason = isDeadReckoningFrozen ? "dead_reckoning_screening_block" : "coordinate_drift"
                 appendEvent(ProtocolEvent(
                     name: "accessory_lock_lost",
@@ -2952,6 +3023,10 @@ public final class RelocViewModel: ObservableObject {
                 keepAlive.nudgeLocationSubscription()
                 if isDeadReckoningFrozen {
                     needsLocationServiceRefresh = true
+                    appendEvent(ProtocolEvent(
+                        name: "joystick_rescue_suggested",
+                        detail: "{\"event\":\"joystick_rescue_suggested\"}"
+                    ))
                 }
                 scheduleLockWatchdog()
             }

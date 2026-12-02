@@ -85,6 +85,7 @@
 "map.wgs84_coord" = "WGS-84 座標";
 
 "map.status.confirmed" = "外設定位已生效 ✓";
+"map.status.confirmed_countdown" = "外設定位已生效 ✓ · %02d:%02d 後重新整理";
 "map.status.pending_refresh" = "待重新整理生效 · ACK %d";
 "map.status.switching" = "切換定位中 · ACK %d";
 "map.status.auth_refresh" = "已驗證 · 待重新整理訂閱";

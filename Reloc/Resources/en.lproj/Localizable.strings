@@ -85,6 +85,7 @@
 "map.wgs84_coord" = "WGS-84 Coordinate";
 
 "map.status.confirmed" = "Accessory GPS Active ✓";
+"map.status.confirmed_countdown" = "Accessory GPS Active ✓ · refresh in %02d:%02d";
 "map.status.pending_refresh" = "Refresh Needed · ACK %d";
 "map.status.switching" = "Locking GPS · ACK %d";
 "map.status.auth_refresh" = "Authenticated · Refresh Needed";
