@@ -303,6 +303,8 @@ public final class RelocViewModel: ObservableObject {
     private var isWarmupActive = false
     private var jumpGraceUntil: TimeInterval = 0
     private var warmupTimeoutTask: Task<Void, Never>?
+    private var warmupStartedAt: TimeInterval = 0
+    private var warmupConfirmedFixes = 0
     private var restoreTask: Task<Void, Never>?
     private var restoreNoticeTask: Task<Void, Never>?
     private var isRestoreRefreshGuideActive = false
@@ -2077,6 +2079,8 @@ public final class RelocViewModel: ObservableObject {
             warmupTarget = warmupPlan.target
             warmupPoint = warmupPlan.point
             isWarmupActive = true
+            warmupStartedAt = ProcessInfo.processInfo.systemUptime
+            warmupConfirmedFixes = 0
             appendEvent(ProtocolEvent(
                 name: "warmup_started",
                 detail: "{\"event\":\"warmup_started\"}"
@@ -2295,7 +2299,7 @@ public final class RelocViewModel: ObservableObject {
     private func scheduleWarmupTimeout() {
         warmupTimeoutTask?.cancel()
         warmupTimeoutTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            try? await Task.sleep(nanoseconds: 45_000_000_000)
             guard !Task.isCancelled, let self, self.snapshot.isRunning, self.isWarmupActive else { return }
             self.completeWarmup(timedOut: true)
         }
@@ -2760,21 +2764,29 @@ public final class RelocViewModel: ObservableObject {
             }
             return
         }
-        // Warm-up completion: CoreLocation accepted the nearby accessory fix — jump to the target now.
-        if isWarmupActive, let warmup = warmupPoint,
-           telemetry.isProducedByAccessory == true,
-           abs(telemetry.timestamp.timeIntervalSinceNow) < 10.0,
-           RouteGeometry.distanceMeters(
-               lat1: telemetry.latitude,
-               lon1: telemetry.longitude,
-               lat2: warmup.latitude,
-               lon2: warmup.longitude
-           ) < 150.0 {
-            isAccessoryLocationConfirmed = true
-            consecutiveLockLossCount = 0
-            session?.markCoreLocationConfirmed(true)
-            completeWarmup(timedOut: false)
-            updateInjectionPhase()
+        // Warm-up dwell: hold the nearby point until CoreLocation has reported it for several
+        // consecutive fixes. locationd needs a few seconds of trusted accessory input before an
+        // in-session jump to a >15 km target can survive CLNmeaScreener.
+        if isWarmupActive, let warmup = warmupPoint {
+            let nearWarmup = telemetry.isProducedByAccessory == true
+                && abs(telemetry.timestamp.timeIntervalSinceNow) < 10.0
+                && RouteGeometry.distanceMeters(
+                    lat1: telemetry.latitude,
+                    lon1: telemetry.longitude,
+                    lat2: warmup.latitude,
+                    lon2: warmup.longitude
+                ) < 150.0
+            if nearWarmup {
+                warmupConfirmedFixes += 1
+                isAccessoryLocationConfirmed = true
+                session?.markCoreLocationConfirmed(true)
+                consecutiveLockLossCount = 0
+                let dwell = ProcessInfo.processInfo.systemUptime - warmupStartedAt
+                if warmupConfirmedFixes >= 8 && dwell >= 8.0 {
+                    completeWarmup(timedOut: false)
+                }
+                updateInjectionPhase()
+            }
             return
         }
         if coreLocation.isReducedAccuracy && !loggedReducedAccuracyForSession {
