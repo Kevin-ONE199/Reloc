@@ -295,6 +295,14 @@ public final class RelocViewModel: ObservableObject {
     private var lastAutoReconnectAt: TimeInterval = 0
     private let autoReconnectCooldownSeconds: TimeInterval = 90.0
     private var loggedReducedAccuracyForSession = false
+    // Auto warm-up for distant (>15 km) fixed targets: `locationd`'s CLNmeaScreener accepts an
+    // accessory feed far more reliably when the session first locks near the real location and
+    // then jumps to the target in-session. This automates the manual "near first, then far" dance.
+    private var warmupTarget: TargetLocation?
+    private var warmupPoint: TargetLocation?
+    private var isWarmupActive = false
+    private var jumpGraceUntil: TimeInterval = 0
+    private var warmupTimeoutTask: Task<Void, Never>?
     private var restoreTask: Task<Void, Never>?
     private var restoreNoticeTask: Task<Void, Never>?
     private var isRestoreRefreshGuideActive = false
@@ -2053,6 +2061,29 @@ public final class RelocViewModel: ObservableObject {
         }
         interruptedSession = nil
 
+        // Auto warm-up for distant fixed targets: lock a nearby coordinate first, then jump.
+        warmupTimeoutTask?.cancel()
+        warmupTimeoutTask = nil
+        warmupTarget = nil
+        warmupPoint = nil
+        isWarmupActive = false
+        jumpGraceUntil = 0
+        let warmupPlan = makeWarmupPlan(
+            for: targetLocation,
+            trajectoryDriver: trajectoryDriver,
+            joystickDriver: joystickDriver
+        )
+        if let warmupPlan {
+            warmupTarget = warmupPlan.target
+            warmupPoint = warmupPlan.point
+            isWarmupActive = true
+            appendEvent(ProtocolEvent(
+                name: "warmup_started",
+                detail: "{\"event\":\"warmup_started\"}"
+            ))
+        }
+        let initialSessionLocation = warmupPlan?.point ?? targetLocation
+
         let effectiveDuration = durationOverrideSeconds ?? durationSeconds
         let config = SessionConfiguration(
             mode: mode,
@@ -2079,7 +2110,7 @@ public final class RelocViewModel: ObservableObject {
         let sessionID = UUID()
         let newSession = AccessoryLocationSession(
             id: sessionID,
-            initialLocation: targetLocation,
+            initialLocation: initialSessionLocation,
             microJitterEnabled: microJitterEnabled,
             trajectoryDriver: trajectoryDriver,
             joystickDriver: joystickDriver,
@@ -2130,6 +2161,12 @@ public final class RelocViewModel: ObservableObject {
                             self.coreLocation.stop()
                         }
                         self.isAccessoryLocationConfirmed = false
+                        self.isWarmupActive = false
+                        self.warmupTarget = nil
+                        self.warmupPoint = nil
+                        self.jumpGraceUntil = 0
+                        self.warmupTimeoutTask?.cancel()
+                        self.warmupTimeoutTask = nil
                         self.needsLocationServiceRefresh = false
                         self.injectionPhase = .idle
                         if self.isLocationRefreshGuideActive {
@@ -2204,10 +2241,91 @@ public final class RelocViewModel: ObservableObject {
         self.session = newSession
         snapshot.isRunning = true
         newSession.start(configuration: config, mfiSigner: mfiSigner)
+        if isWarmupActive {
+            scheduleWarmupTimeout()
+        }
+    }
+
+    // MARK: - Auto Warm-Up (Distant Fixed Targets)
+
+    private struct WarmupPlan {
+        let point: TargetLocation
+        let target: TargetLocation
+    }
+
+    /// For a fixed target farther than 15 km from the known real location, choose a warm-up
+    /// coordinate 0.9–1.4 km away from the real location. CLNmeaScreener accepts this nearby
+    /// feed; once CoreLocation confirms it, the session jumps to the real target in-place.
+    private func makeWarmupPlan(
+        for target: TargetLocation,
+        trajectoryDriver: TrajectoryDriver?,
+        joystickDriver: JoystickDriver?
+    ) -> WarmupPlan? {
+        guard trajectoryDriver == nil, joystickDriver == nil else { return nil }
+        let real: TargetLocation
+        if let latest = coreLocation.latest,
+           latest.isProducedByAccessory == false,
+           abs(latest.timestamp.timeIntervalSinceNow) < 120.0 {
+            real = TargetLocation(latitude: latest.latitude, longitude: latest.longitude, altitude: latest.altitude)
+        } else if let stored = lastKnownRealLocation {
+            real = stored
+        } else {
+            return nil
+        }
+        let distance = RouteGeometry.distanceMeters(
+            lat1: real.latitude,
+            lon1: real.longitude,
+            lat2: target.latitude,
+            lon2: target.longitude
+        )
+        guard distance > 15_000.0 else { return nil }
+        let radius = Double.random(in: 900.0...1_400.0)
+        let bearing = Double.random(in: 0..<(2 * Double.pi))
+        let latRadians = real.latitude * Double.pi / 180.0
+        let deltaLat = (radius * cos(bearing)) / 111_320.0
+        let deltaLon = (radius * sin(bearing)) / max(1.0, 111_320.0 * cos(latRadians))
+        let point = TargetLocation(
+            latitude: real.latitude + deltaLat,
+            longitude: real.longitude + deltaLon,
+            altitude: real.altitude
+        )
+        return WarmupPlan(point: point, target: target)
+    }
+
+    private func scheduleWarmupTimeout() {
+        warmupTimeoutTask?.cancel()
+        warmupTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            guard !Task.isCancelled, let self, self.snapshot.isRunning, self.isWarmupActive else { return }
+            self.completeWarmup(timedOut: true)
+        }
+    }
+
+    private func completeWarmup(timedOut: Bool) {
+        guard isWarmupActive, let target = warmupTarget else { return }
+        isWarmupActive = false
+        warmupTimeoutTask?.cancel()
+        warmupTimeoutTask = nil
+        session?.locationBox.set(target)
+        session?.notifyLocationUpdated(resetKalman: true)
+        session?.triggerFastBurst(seconds: 15.0)
+        // Allow locationd a few seconds to follow the in-session jump before distance checks resume.
+        jumpGraceUntil = ProcessInfo.processInfo.systemUptime + 12.0
+        consecutiveLockLossCount = 0
+        appendEvent(ProtocolEvent(
+            name: "warmup_completed",
+            detail: String(format: "{\"event\":\"warmup_completed\",\"timed_out\":%@,\"lat\":%.5f,\"lon\":%.5f}", timedOut ? "true" : "false", target.latitude, target.longitude)
+        ))
     }
 
     public func stopAndRestore() {
         cancelTriggerTasks()
+        isWarmupActive = false
+        warmupTarget = nil
+        warmupPoint = nil
+        jumpGraceUntil = 0
+        warmupTimeoutTask?.cancel()
+        warmupTimeoutTask = nil
         let activeSession = session
         session = nil
         pendingBackgroundSnapshot = nil
@@ -2560,7 +2678,7 @@ public final class RelocViewModel: ObservableObject {
             // is blocking the jump — surface the 1-tap Location Services refresh banner cleanly.
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard !Task.isCancelled, self.snapshot.isRunning else { return }
-            if !self.isAccessoryLocationConfirmed {
+            if !self.isAccessoryLocationConfirmed && !self.isWarmupActive {
                 self.needsLocationServiceRefresh = true
             }
         }
@@ -2633,7 +2751,30 @@ public final class RelocViewModel: ObservableObject {
             if !snapshot.isRunning {
                 isAccessoryLocationConfirmed = false
                 resetDeadReckoningTracker()
+                isWarmupActive = false
+                warmupTarget = nil
+                warmupPoint = nil
+                jumpGraceUntil = 0
+                warmupTimeoutTask?.cancel()
+                warmupTimeoutTask = nil
             }
+            return
+        }
+        // Warm-up completion: CoreLocation accepted the nearby accessory fix — jump to the target now.
+        if isWarmupActive, let warmup = warmupPoint,
+           telemetry.isProducedByAccessory == true,
+           abs(telemetry.timestamp.timeIntervalSinceNow) < 10.0,
+           RouteGeometry.distanceMeters(
+               lat1: telemetry.latitude,
+               lon1: telemetry.longitude,
+               lat2: warmup.latitude,
+               lon2: warmup.longitude
+           ) < 150.0 {
+            isAccessoryLocationConfirmed = true
+            consecutiveLockLossCount = 0
+            session?.markCoreLocationConfirmed(true)
+            completeWarmup(timedOut: false)
+            updateInjectionPhase()
             return
         }
         if coreLocation.isReducedAccuracy && !loggedReducedAccuracyForSession {
@@ -2714,12 +2855,20 @@ public final class RelocViewModel: ObservableObject {
         }
 
         let hasFreshSessionPackets = isAccessoryLocationConfirmed || snapshot.packetsAcknowledged >= 2
+        // After the warm-up jump, locationd needs a few seconds to follow the new target; don't
+        // treat the still-nearby stale fix as a lock loss during that window.
+        let inJumpGrace = ProcessInfo.processInfo.systemUptime < jumpGraceUntil
         let confirmed = !snapshot.activeSentences.isEmpty
             && hasFreshSessionPackets
             && isFreshFix
             && (telemetry.isProducedByAccessory == true)
             && !isDeadReckoningFrozen
-            && distance < maxDistanceMeters
+            && (inJumpGrace || distance < maxDistanceMeters)
+
+        if inJumpGrace && distance < 5_000.0 {
+            // locationd followed the in-session jump; resume normal distance enforcement.
+            jumpGraceUntil = 0
+        }
 
         if confirmed {
             consecutiveLockLossCount = 0
